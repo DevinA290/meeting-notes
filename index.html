@@ -8,9 +8,9 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; img-src 'self' data:; connect-src 'self' https://frspsvrczmqeznfienlj.supabase.co; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Meeting Notes</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f5e63'/%3E%3Cpath d='M9 10h14M9 16h14M9 22h8' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css?v=3">
+<link rel="stylesheet" href="styles.css?v=4">
 <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js" integrity="sha384-FwcSWLQVADltHPNUvAcFYVAWQOxfo21+ooyn1d4/w2k41CctUzs4Fn9o3nO11RE7" crossorigin="anonymous"></script>
-<script defer src="app.js?v=3"></script>
+<script defer src="app.js?v=4"></script>
 </head>
 <body>
 
@@ -36,8 +36,22 @@
     <button id="signoutBtn">Sign out</button>
   </div></div>
   <div class="wrap">
-    <header class="top"><h1>Meetings</h1></header>
+    <header class="top spread"><h1>Meetings</h1><button id="newBtn">New blank meeting</button></header>
     <div id="homeBanner" class="flag" hidden></div>
+    <form id="newForm" class="card" hidden>
+      <h2>New blank meeting</h2>
+      <div class="fields">
+        <div><label for="nEvent">Event</label><select id="nEvent"></select></div>
+        <div id="nEventNameBox"><label for="nEventName">New event name</label><input id="nEventName"></div>
+        <div class="full"><label for="nTitle">Title</label><input id="nTitle" required pattern=".*\S.*"></div>
+        <div><label for="nDate">Date</label><input id="nDate" type="date" required></div>
+        <div><label for="nTime">Start time (optional)</label><input id="nTime" type="time"></div>
+        <div class="full"><label for="nPlace">Place</label><input id="nPlace"></div>
+        <div class="full"><label for="nAgenda">Agenda, one item per line</label><textarea id="nAgenda" rows="8" required></textarea><span id="nCount" class="status"></span></div>
+      </div>
+      <button class="primary" id="nCreate">Create</button> <button type="button" id="nCancel">Cancel</button>
+      <p id="newMsg" class="status" role="status"></p>
+    </form>
     <div id="meetingList"></div>
   </div>
 </section>
@@ -84,6 +98,27 @@
       <textarea id="minutes" readonly aria-label="Organized minutes"></textarea>
     </section>
     <p class="foot">Notes save on this device as you type, then sync to your private database. This page keeps working without a connection.</p>
+  </div>
+</section>
+
+<!-- Event -->
+<section id="event" hidden>
+  <div class="bar"><div class="wrap">
+    <button id="eBackBtn" aria-label="All meetings" title="All meetings">←</button>
+    <strong>Event</strong><span class="sp"></span>
+    <span id="eventStatus" class="status" role="status"></span>
+  </div></div>
+  <div class="wrap">
+    <div id="eventBanner" class="flag" hidden></div>
+    <header class="top"><h1 id="eTitle"></h1><p id="eNotes"></p></header>
+    <section class="card"><h2>Open action items</h2>
+      <p class="mute">From every meeting in this event. Tick one to mark it done.</p>
+      <div id="eActions" class="chk"></div>
+      <p id="eNoActions" class="mute"></p>
+    </section>
+    <section class="card"><h2>Roster</h2><div id="eRoster"></div></section>
+    <section class="card"><h2 id="eCheckTitle"></h2><div id="eChecklist"></div></section>
+    <p class="foot">Changes save the same way as your notes.</p>
   </div>
 </section>
 

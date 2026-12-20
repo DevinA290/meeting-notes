@@ -6,8 +6,8 @@
    1. Each keystroke writes the cell to localStorage at once   (mn:d:<key>).
    2. About a second after typing stops, pending cells go to the database.
    3. A pending cell is removed only after the database returns the saved row.
-   A copy of each opened meeting is also kept locally (mn:m:, mn:ev:), so the
-   page works with no connection, including Build summary. */
+   A copy of each opened meeting and event is also kept locally (mn:m:, mn:ev:,
+   mn:ea:), so the page works with no connection, including Build summary. */
 (() => {
 'use strict';
 
@@ -52,6 +52,7 @@ let hasSession = false;
 /* ---------- current meeting and pending edits ---------- */
 let M = null;               // { id, meeting, items: [{..., note:{v,u}, fields:{key:{v,u}}}] }
 let E = null;               // { id, event, roster: [], checklist: [] }
+let X = null;               // event page only: { id: event id, rows: [open action items] }
 const D = new Map();        // pending cells: key -> { v: value, t: edit time, b: server value before the edit }
 const touched = new Map();  // key -> when this page last changed it (performance.now)
 
@@ -61,19 +62,21 @@ const K = {
   field: (item, f) => `item_field_values|${item.id}|${f}`,
   roster: (r, col) => `roster_entries|${r.id}|${col}`,
   check: (c) => `checklist_entries|${c.id}|done`,
+  action: (a) => `action_items|${a.id}|done`,
 };
 const splitKey = (key) => { const [table, id, ...rest] = key.split('|'); return { table, id, col: rest.join('|') }; };
 
-// The server's last known value of a cell inside a cached meeting/event pair.
-function readCell(m, ev, key) {
+const eventRows = (ev, table) => (ev && ev[table === 'roster_entries' ? 'roster' : 'checklist']) || [];
+// The server's last known value of a cell inside cached meeting, event and action data.
+function readCell(m, ev, key, acts = X) {
   const { table, id, col } = splitKey(key);
   if (table === 'meetings') return m && m.id === id ? { v: m.meeting[col] ?? '', u: m.meeting.updated_at } : null;
   if (table === 'item_notes') { const i = m && m.items.find((x) => x.id === id); return i ? i.note : null; }
   if (table === 'item_field_values') { const i = m && m.items.find((x) => x.id === id); return i ? i.fields[col] || { v: '', u: null } : null; }
-  const row = ev && ev[table === 'roster_entries' ? 'roster' : 'checklist'].find((x) => x.id === id);
+  const row = (table === 'action_items' ? (acts ? acts.rows : []) : eventRows(ev, table)).find((x) => x.id === id);
   return row ? { v: row[col], u: row.updated_at } : null;
 }
-function writeCell(m, ev, key, v, u) {
+function writeCell(m, ev, key, v, u, acts = X) {
   const { table, id, col } = splitKey(key);
   if (table === 'meetings') { if (!m || m.id !== id) return false; m.meeting[col] = v; m.meeting.updated_at = u; return true; }
   if (table === 'item_notes' || table === 'item_field_values') {
@@ -81,7 +84,7 @@ function writeCell(m, ev, key, v, u) {
     if (table === 'item_notes') i.note = { v, u }; else i.fields[col] = { v, u };
     return true;
   }
-  const row = ev && ev[table === 'roster_entries' ? 'roster' : 'checklist'].find((x) => x.id === id);
+  const row = (table === 'action_items' ? (acts ? acts.rows : []) : eventRows(ev, table)).find((x) => x.id === id);
   if (!row) return false;
   row[col] = v; row.updated_at = u; return true;
 }
@@ -91,14 +94,14 @@ const text = (key) => (get(key) || '').toString().trim();
 function cacheCurrent() {
   if (M) ls.set('mn:m:' + M.id, M);
   if (E) ls.set('mn:ev:' + E.id, E);
+  if (X) ls.set('mn:ea:' + X.id, X);
 }
 // Record a value the server has confirmed, in the open meeting and every cached copy.
 function patchCaches(key, v, u) {
   if (writeCell(M, E, key, v, u)) { cacheCurrent(); return; }
-  for (const k of [...ls.keys('mn:m:'), ...ls.keys('mn:ev:')]) {
+  for (const kind of ['mn:m:', 'mn:ev:', 'mn:ea:']) for (const k of ls.keys(kind)) {
     const c = ls.get(k); if (!c) continue;
-    const isEvent = k.startsWith('mn:ev:');
-    if (writeCell(isEvent ? null : c, isEvent ? c : null, key, v, u)) ls.set(k, c);
+    if (writeCell(kind === 'mn:m:' ? c : null, kind === 'mn:ev:' ? c : null, key, v, u, kind === 'mn:ea:' ? c : null)) ls.set(k, c);
   }
 }
 
@@ -181,6 +184,8 @@ async function pushRow(table, id, cells) {
   else if (table === 'item_field_values') q = sb.from(table).upsert(cells.map((c) => ({ agenda_item_id: id, field_key: c.col, value: c.v })), { onConflict: 'agenda_item_id,field_key' });
   else q = sb.from(table).update(Object.fromEntries(cells.map((c) => [c.col, c.v]))).eq('id', id);
   const { data, error } = await ask(q.select());
+  // Rebuilding a summary can remove an action item. A tick on one that is gone has nothing left to save.
+  if (table === 'action_items' && !error && data && !data.length) { for (const c of cells) dropPending(c.key); return; }
   // No row back means nothing was saved, so the edit stays pending.
   if (error || !data || !data.length) { refused = true; console.warn('Not saved:', table, error && error.message); return; }
   for (const c of cells) {
@@ -221,7 +226,7 @@ async function doFlush() {
       for (const k of ls.keys('mn:a:')) {
         const raw = localStorage.getItem(k);
         const { error } = await ask(sb.rpc('sync_action_items', { p_meeting_id: k.slice(5), p_items: JSON.parse(raw) }));
-        if (error) refused = true; else if (localStorage.getItem(k) === raw) ls.del(k);
+        if (error) refused = true; else if (localStorage.getItem(k) === raw) { ls.del(k); if (X) setTimeout(refreshEvent, 0, X.id); }
       }
     }
     failed = false;
@@ -231,17 +236,17 @@ async function doFlush() {
 }
 
 function status() {
-  const el = $('saved'), home = $('homeStatus');
+  const home = $('homeStatus');
   let msg, off = true;
   if (!localOk) msg = 'This device is not storing notes. Keep the connection on and copy your summary';
   else if (!hasSession) msg = navigator.onLine ? 'Saved on this device, not signed in' : 'Offline, saved on this device';
   else if (!navigator.onLine || failed) msg = 'Offline, saved on this device';
   else if (refused) msg = 'Not synced yet, saved on this device';
   else { off = false; msg = waiting() || flushing ? 'Saving' : 'Saved'; }
-  for (const n of [el, home]) { if (n.textContent !== msg) n.textContent = msg; n.classList.toggle('off', off); }
+  for (const n of [$('saved'), $('eventStatus'), home]) { if (n.textContent !== msg) n.textContent = msg; n.classList.toggle('off', off); }
   home.hidden = !off && msg === 'Saved';
   const signed = hasSession || !navigator.onLine;
-  for (const b of [$('banner'), $('homeBanner')]) {
+  for (const b of [$('banner'), $('eventBanner'), $('homeBanner')]) {
     if (b.dataset.copy) continue;
     if (signed) { b.hidden = true; b.textContent = ''; } else if (b.hidden && !booting) {
       b.innerHTML = 'You are signed out. Your notes are safe on this device and will sync after you sign in again. <button data-act="signin">Sign in</button>';
@@ -274,16 +279,26 @@ async function fetchMeeting(id) {
   };
 }
 function cellKeys(m, ev) {
-  const keys = ['present', 'absent', 'started', 'ended', 'status'].map((c) => `meetings|${m.id}|${c}`);
+  const keys = eventKeys(ev).concat(['present', 'absent', 'started', 'ended', 'status'].map((c) => `meetings|${m.id}|${c}`));
   for (const i of m.items) { keys.push(`item_notes|${i.id}|raw_text`); for (const f of i.field_defs) keys.push(`item_field_values|${i.id}|${f[0]}`); }
-  for (const r of ev.roster) for (const c of ['overseer', 'assistant', 'status']) keys.push(`roster_entries|${r.id}|${c}`);
-  for (const c of ev.checklist) keys.push(`checklist_entries|${c.id}|done`);
   return keys;
+}
+function eventKeys(ev) {
+  return [...ev.roster.flatMap((r) => ['overseer', 'assistant', 'status'].map((c) => `roster_entries|${r.id}|${c}`)), ...ev.checklist.map((c) => `checklist_entries|${c.id}|done`)];
 }
 // Everything that decides the page layout, as opposed to the values in the boxes.
 const shape = (m, ev) => JSON.stringify([m.meeting.title, m.meeting.meeting_date, m.meeting.start_time, m.meeting.location, m.meeting.source_note, ev.event.name, ev.event.short_name,
   m.items.map((i) => [i.id, i.letter, i.title, i.refs, i.flag, i.talking_points, i.field_defs, i.kind]),
   ev.roster.map((r) => [r.id, r.role_name, r.oversight_group]), ev.checklist.map((c) => [c.id, c.section, c.text, c.ref])]);
+
+// Fold fresh server data in without losing anything typed here in the meantime.
+function mergeCells(keys, m, ev, acts, began) {
+  for (const key of keys) {
+    const s = readCell(m, ev, key, acts);
+    if (D.has(key)) resolve(key, s.v, s.u);
+    else if ((touched.get(key) || 0) > began) { const c = readCell(M, E, key); if (c) writeCell(m, ev, key, c.v, c.u, acts); }
+  }
+}
 
 async function refreshMeeting(id) {
   if (!sb || !hasSession) return;
@@ -293,11 +308,7 @@ async function refreshMeeting(id) {
   failed = false;
   if (currentId() !== id) return;
   if (!got) { if (!M) showMissing(false); return; }
-  for (const key of cellKeys(got.m, got.ev)) {
-    const s = readCell(got.m, got.ev, key);
-    if (D.has(key)) resolve(key, s.v, s.u);
-    else if ((touched.get(key) || 0) > began) { const c = readCell(M, E, key); if (c) writeCell(got.m, got.ev, key, c.v, c.u); }
-  }
+  mergeCells(cellKeys(got.m, got.ev), got.m, got.ev, null, began);
   const same = M && E && shape(M, E) === shape(got.m, got.ev);
   M = got.m; E = got.ev; cacheCurrent();
   if (same) showValues(); else renderMeeting();
@@ -306,8 +317,10 @@ async function refreshMeeting(id) {
 }
 
 /* ---------- screens ---------- */
-function show(id) { for (const s of ['signin', 'home', 'meeting', 'loading']) $(s).hidden = s !== id; }
-const currentId = () => { const m = location.hash.match(/^#m=([0-9a-f-]{36})$/); return m ? m[1] : null; };
+function show(id) { for (const s of ['signin', 'home', 'meeting', 'event', 'loading']) $(s).hidden = s !== id; }
+const hashId = (kind) => { const m = location.hash.match(/^#([me])=([0-9a-f-]{36})$/); return m && m[1] === kind ? m[2] : null; };
+const currentId = () => hashId('m'), currentEventId = () => hashId('e');
+const onHome = () => !currentId() && !currentEventId();
 
 const longDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); };
 const shortDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); };
@@ -315,8 +328,10 @@ const clockTime = (t) => { if (!t) return ''; const [h, m] = t.split(':').map(Nu
 const eventLabel = () => E.event.short_name || E.event.name;
 
 function route() {
-  const id = currentId();
+  const id = currentId(), eventId = currentEventId();
   $('banner').hidden = true; delete $('banner').dataset.copy;
+  if (eventId) { openEvent(eventId); return; }
+  X = null;
   if (!id) { M = E = null; openHome(); return; }
   if (!M || M.id !== id) {
     $('out').classList.remove('on'); $('minutes').value = ''; mode = 'summary';
@@ -328,35 +343,148 @@ function route() {
   refreshMeeting(id);
 }
 function showMissing(noConnection) {
-  $('loading').innerHTML = `<p class="mute pad">${noConnection ? 'This meeting has not been opened on this device yet, and the connection is not working. It will load when the connection returns.' : 'This meeting no longer exists.'}</p><p><button data-act="home">All meetings</button></p>`;
+  $('loading').innerHTML = `<p class="mute pad">${noConnection ? 'This page has not been opened on this device yet, and the connection is not working. It will load when the connection returns.' : 'This page no longer exists.'}</p><p><button data-act="home">All meetings</button></p>`;
   show('loading');
 }
 
-function openHome() { document.title = 'Meeting Notes'; renderHome(ls.get('mn:list')); show('home'); status(); refreshHome(); }
-function renderHome(list) {
-  if (!list) { $('meetingList').innerHTML = '<p class="mute">Loading…</p>'; return; }
-  $('meetingList').innerHTML = list.length ? list.map((m) => {
+function openHome() { document.title = 'Meeting Notes'; renderHome(ls.get('mn:events')); show('home'); status(); refreshHome(); }
+const newestFirst = (a, b) => (b.meeting_date + (b.start_time || '')).localeCompare(a.meeting_date + (a.start_time || ''));
+function renderHome(events) {
+  if (!events) { $('meetingList').innerHTML = '<p class="mute">Loading…</p>'; return; }
+  $('meetingList').innerHTML = events.length ? events.map((ev) => `<section class="group"><div class="ghead"><h2>${esc(ev.name)}</h2><a href="#e=${esc(ev.id)}">Roster, checklist and open action items</a></div>
+    ${ev.meetings.map((m) => {
     const d = D.get(`meetings|${m.id}|status`), st = d ? d.v : m.status;
     return `<a class="card mrow" href="#m=${esc(m.id)}"><span class="when">${esc(shortDate(m.meeting_date))}${m.start_time ? ' · ' + esc(clockTime(m.start_time)) : ''}</span>
-      <span class="what"><strong>${esc(m.title)}</strong><small>${esc(m.events ? m.events.name : '')}</small></span><span class="pill ${esc(st)}">${esc(MEETING_STATUS[st] || st)}</span></a>`;
-  }).join('') : '<p class="mute">No meetings yet.</p>';
+      <span class="what"><strong>${esc(m.title)}</strong></span><span class="pill ${esc(st)}">${esc(MEETING_STATUS[st] || st)}</span></a>`;
+  }).join('') || '<p class="mute">No meetings yet.</p>'}</section>`).join('') : '<p class="mute">No meetings yet.</p>';
 }
 async function refreshHome() {
   if (!sb || !hasSession) return;
   try {
-    const { data, error } = await ask(sb.from('meetings').select('id, title, meeting_date, start_time, status, events(name)').order('meeting_date', { ascending: false }).order('start_time', { ascending: false }));
+    const { data, error } = await ask(sb.from('events').select('id, name, created_at, meetings(id, title, meeting_date, start_time, location, note_taker, status)'));
     if (error) throw new Offline(error.message);
     failed = false;
-    ls.set('mn:list', data);
-    if (!currentId()) renderHome(data);
+    for (const ev of data) ev.meetings.sort(newestFirst);
+    // Events with the newest meeting first; events without meetings last.
+    const key = (ev) => (ev.meetings.length ? '1' + ev.meetings[0].meeting_date : '0') + ev.created_at;
+    data.sort((x, y) => key(y).localeCompare(key(x)));
+    ls.set('mn:events', data); ls.del('mn:list');
+    if (onHome()) renderHome(data);
     // Keep the next few meetings on this device, ready for a place with no signal.
-    for (const m of data.filter((x) => x.status !== 'done').slice(0, 3)) {
-      if (currentId()) break;
+    for (const m of data.flatMap((ev) => ev.meetings).filter((x) => x.status !== 'done').sort(newestFirst).slice(0, 3)) {
+      if (!onHome()) break;
       const got = await fetchMeeting(m.id);
-      if (got && !currentId()) { ls.set('mn:m:' + got.m.id, got.m); ls.set('mn:ev:' + got.ev.id, got.ev); }
+      if (got && onHome()) { ls.set('mn:m:' + got.m.id, got.m); ls.set('mn:ev:' + got.ev.id, got.ev); }
     }
-  } catch (e) { failed = true; if (!ls.get('mn:list') && !currentId()) $('meetingList').innerHTML = '<p class="mute">No connection. Your meetings will appear when it returns.</p>'; }
+  } catch (e) { failed = true; if (!ls.get('mn:events') && onHome()) $('meetingList').innerHTML = '<p class="mute">No connection. Your meetings will appear when it returns.</p>'; }
   status();
+}
+
+/* ---------- new blank meeting ---------- */
+const letterFor = (n) => (n >= 26 ? letterFor(Math.floor(n / 26) - 1) : '') + String.fromCharCode(65 + (n % 26));
+// One agenda item per line. Numbering, letters and bullets in front are dropped.
+const agendaLines = (raw) => raw.split('\n').map((l) => l.trim().replace(/^(?:[-•*–]\s+|(?:[A-Za-z]|\d{1,2})[.):]\s+)/, '').trim()).filter(Boolean);
+function openNewForm() {
+  const events = ls.get('mn:events') || [];
+  $('nEvent').innerHTML = events.map((ev) => `<option value="${esc(ev.id)}">${esc(ev.name)}</option>`).join('') + '<option value="">New event…</option>';
+  $('newMsg').textContent = ''; delete $('newForm').dataset.ids;
+  $('newForm').hidden = false; $('newBtn').hidden = true; eventChoice(); countItems(); $('nTitle').focus();
+}
+function closeNewForm() { $('newForm').reset(); $('newForm').hidden = true; $('newBtn').hidden = false; }
+function eventChoice() { const isNew = !$('nEvent').value; $('nEventNameBox').hidden = !isNew; $('nEventName').required = isNew; }
+function countItems() { const n = agendaLines($('nAgenda').value).length; $('nCount').textContent = n ? `${n} agenda item${n === 1 ? '' : 's'}` : ''; }
+async function createMeeting(e) {
+  e.preventDefault();
+  const msg = $('newMsg'), btn = $('nCreate'), titles = agendaLines($('nAgenda').value);
+  if (!titles.length) { msg.textContent = 'Paste at least one agenda item.'; return; }
+  if (!sb || !hasSession || !navigator.onLine) { msg.textContent = 'You need a connection to create a meeting. What you typed is still here.'; return; }
+  // The same ids are reused if you press Create again, so a retry cannot make a duplicate.
+  const form = $('newForm');
+  if (!form.dataset.ids) form.dataset.ids = JSON.stringify({ event: crypto.randomUUID(), meeting: crypto.randomUUID(), items: [] });
+  const ids = JSON.parse(form.dataset.ids);
+  while (ids.items.length < titles.length) ids.items.push(crypto.randomUUID());
+  form.dataset.ids = JSON.stringify(ids);
+  const eventId = $('nEvent').value || ids.event;
+  const known = (ls.get('mn:events') || []).find((ev) => ev.id === eventId), last = known && known.meetings[0];
+  btn.disabled = true; msg.textContent = 'Creating…';
+  const must = async (q) => { const { data, error } = await ask(q.select('id')); if (error || !data || !data.length) throw new Error(error ? error.message : 'not saved'); };
+  try {
+    if (!$('nEvent').value) await must(sb.from('events').upsert({ id: ids.event, name: $('nEventName').value.trim(), year: Number($('nDate').value.slice(0, 4)) }));
+    await must(sb.from('meetings').upsert({ id: ids.meeting, event_id: eventId, title: $('nTitle').value.trim(), meeting_date: $('nDate').value, start_time: $('nTime').value || null, location: $('nPlace').value.trim(), note_taker: last ? last.note_taker : '' }));
+    await must(sb.from('agenda_items').upsert(titles.map((title, n) => ({ id: ids.items[n], meeting_id: ids.meeting, position: n, letter: letterFor(n), title }))));
+    // A retry after a lost reply may have left extra rows from a longer list.
+    await ask(sb.from('agenda_items').delete().eq('meeting_id', ids.meeting).gte('position', titles.length));
+    closeNewForm(); location.hash = '#m=' + ids.meeting;
+  } catch (err) { console.warn('Create failed:', err.message); msg.textContent = 'Could not create the meeting. Check the connection and press Create again.'; }
+  btn.disabled = false;
+}
+
+/* ---------- event page ---------- */
+async function refreshEvent(id) {
+  if (!sb || !hasSession) return;
+  const began = performance.now();
+  let ev, acts;
+  try {
+    const [a, b] = await Promise.all([
+      ask(sb.from('events').select('*, roster_entries(*), checklist_entries(*)').eq('id', id).maybeSingle()),
+      ask(sb.from('action_items').select('id, owner, text, done, updated_at, agenda_items(letter), meetings!inner(id, title, meeting_date, event_id)').eq('meetings.event_id', id).eq('done', false)),
+    ]);
+    if (a.error || b.error) throw new Offline((a.error || b.error).message);
+    ev = a.data; acts = b.data;
+  } catch (e) { failed = true; status(); if (!E) showMissing(true); return; }
+  failed = false;
+  if (currentEventId() !== id) return;
+  if (!ev) { showMissing(false); return; }
+  const { roster_entries: roster, checklist_entries: checklist, ...event } = ev;
+  const freshE = { id, event, roster: roster.sort(byPosition), checklist: checklist.sort(byPosition) };
+  const freshX = { id, rows: acts };
+  // Items ticked during this visit stay on screen, so a slip can be undone.
+  if (X) for (const a of X.rows) if (get(K.action(a)) && touched.has(K.action(a)) && !acts.some((r) => r.id === a.id)) acts.push(a);
+  acts.sort((x, y) => y.meetings.meeting_date.localeCompare(x.meetings.meeting_date) || x.owner.localeCompare(y.owner) || x.text.localeCompare(y.text));
+  mergeCells([...eventKeys(freshE), ...acts.map((a) => K.action(a))], null, freshE, freshX, began);
+  const look = (e, x) => JSON.stringify([!!x.unknown, e.event.name, e.roster.map((r) => [r.id, r.role_name, r.oversight_group]), e.checklist.map((c) => [c.id, c.section, c.text, c.ref]), x.rows.map((a) => [a.id, a.owner, a.text])]);
+  const same = E && X && look(E, X) === look(freshE, freshX);
+  E = freshE; X = freshX; cacheCurrent();
+  if (same) showValues(); else renderEvent();
+  status();
+  if (waiting()) schedule(0);
+}
+function openEvent(id) {
+  M = null;
+  if (!X || X.id !== id) {
+    touchedActionsReset();
+    E = ls.get('mn:ev:' + id); X = ls.get('mn:ea:' + id) || { id, rows: [], unknown: true };
+    X.rows = X.rows.filter((a) => !get(K.action(a)));
+    if (E) renderEvent(); else { show('loading'); if (!hasSession && !booting) showMissing(true); }
+    window.scrollTo(0, 0);
+  }
+  status(); refreshEvent(id);
+}
+function touchedActionsReset() { for (const k of [...touched.keys()]) if (k.startsWith('action_items|')) touched.delete(k); }
+function renderEvent() {
+  document.title = E.event.name; $('eTitle').textContent = E.event.name; $('eNotes').textContent = E.event.notes || '';
+  const byMeeting = new Map();
+  for (const a of X.rows) { const k = a.meetings.id; if (!byMeeting.has(k)) byMeeting.set(k, []); byMeeting.get(k).push(a); }
+  $('eActions').innerHTML = byMeeting.size ? [...byMeeting.values()].map((rows) => `<h3><a href="#m=${esc(rows[0].meetings.id)}">${esc(rows[0].meetings.title)} — ${esc(shortDate(rows[0].meetings.meeting_date))}</a></h3>${rows.map((a) => `<input type="checkbox" id="a_${a.id}" data-k="${K.action(a)}"><label for="a_${a.id}"><b>${esc(a.owner)}:</b> ${esc(a.text)}${a.agenda_items ? ` <small>[${esc(a.agenda_items.letter)}]</small>` : ''}</label>`).join('')}`).join('') : '';
+  $('eNoActions').hidden = !!byMeeting.size;
+  $('eNoActions').textContent = X.unknown ? 'Open action items will appear once there is a connection.' : 'Nothing open. Lines that start with @Name: show up here after you press Build summary in a meeting.';
+  $('eRoster').innerHTML = E.roster.length ? rosterTable() : '<p class="mute">No roster for this event yet.</p>';
+  $('eCheckTitle').textContent = E.event.checklist_title;
+  $('eChecklist').innerHTML = E.checklist.length ? checklistBoxes() : '<p class="mute">No checklist for this event yet.</p>';
+  showValues(); show('event');
+}
+
+function rosterTable() {
+  return `<div class="tw"><table><thead><tr><th>Department</th><th>Overseer</th><th>Assistant(s)</th><th>Status</th></tr></thead><tbody>${E.roster.map((r) => `<tr><td class="dn">${esc(r.role_name)}<small>${esc(r.oversight_group)}</small></td>
+    <td><input placeholder="Overseer" aria-label="${esc(r.role_name)} overseer" data-k="${K.roster(r, 'overseer')}"></td><td><input placeholder="Assistant(s)" aria-label="${esc(r.role_name)} assistant" data-k="${K.roster(r, 'assistant')}"></td>
+    <td><select aria-label="${esc(r.role_name)} status" data-k="${K.roster(r, 'status')}">${ROSTER_STATUS.map((s) => `<option>${s}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>`;
+}
+function checklistBoxes() {
+  let section = null;
+  return `<div class="chk">${E.checklist.map((c) => {
+    const head = c.section !== section ? `<h3>${esc(section = c.section)}</h3>` : '';
+    return `${head}<input type="checkbox" id="c_${c.id}" data-k="${K.check(c)}"><label for="c_${c.id}">${esc(c.text)}${c.ref ? ` <small>(${esc(c.ref)})</small>` : ''}</label>`;
+  }).join('')}</div>`;
 }
 
 function renderMeeting() {
@@ -372,30 +500,18 @@ function renderMeeting() {
   $('items').innerHTML = M.items.map((i) => {
     const pts = i.talking_points.map((g) => `<h3>${esc(g[0])}</h3><ul>${g[1].map((p) => `<li>${p[0] ? `<b>${esc(p[0])}</b> — ` : ''}${esc(p[1])}</li>`).join('')}</ul>`).join('');
     const fields = i.field_defs.length ? `<div class="fields">${i.field_defs.map((f) => box(`f_${i.id}_${f[0]}`, f[1], K.field(i, f[0]))).join('')}</div>` : '';
-    let extra = '';
-    if (i.kind === 'roster') {
-      extra = `<div class="tw"><table><thead><tr><th>Department</th><th>Overseer</th><th>Assistant(s)</th><th>Status</th></tr></thead><tbody>${E.roster.map((r) => `<tr><td class="dn">${esc(r.role_name)}<small>${esc(r.oversight_group)}</small></td>
-        <td><input placeholder="Overseer" aria-label="${esc(r.role_name)} overseer" data-k="${K.roster(r, 'overseer')}"></td><td><input placeholder="Assistant(s)" aria-label="${esc(r.role_name)} assistant" data-k="${K.roster(r, 'assistant')}"></td>
-        <td><select aria-label="${esc(r.role_name)} status" data-k="${K.roster(r, 'status')}">${ROSTER_STATUS.map((s) => `<option>${s}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>`;
-    }
-    if (i.kind === 'checklist') {
-      let section = null;
-      extra = `<div class="chk">${E.checklist.map((c) => {
-        const head = c.section !== section ? `<h3>${esc(section = c.section)}</h3>` : '';
-        return `${head}<input type="checkbox" id="c_${c.id}" data-k="${K.check(c)}"><label for="c_${c.id}">${esc(c.text)}${c.ref ? ` <small>(${esc(c.ref)})</small>` : ''}</label>`;
-      }).join('')}</div>`;
-    }
+    const extra = i.kind === 'roster' ? rosterTable() : i.kind === 'checklist' ? checklistBoxes() : '';
     return `<section class="card item" id="item-${i.id}"><h2><span class="ltr">${esc(i.letter)}</span>${esc(i.title)}</h2><div class="ref">${esc(i.refs)}</div>
       ${i.flag ? `<div class="flag">${esc(i.flag)}</div>` : ''}
-      <div class="cols"><div class="pts">${pts}</div><div class="notes">${fields}<label for="n_${i.id}">Notes for ${esc(i.letter)} — <b>!</b> decision · <b>@Name:</b> action · <b>?</b> question</label><textarea id="n_${i.id}" data-k="${K.note(i)}" placeholder="Type as they talk…"></textarea></div></div>${extra}</section>`;
+      <div class="cols${pts ? '' : ' solo'}"><div class="pts">${pts}</div><div class="notes">${fields}<label for="n_${i.id}">Notes for ${esc(i.letter)} — <b>!</b> decision · <b>@Name:</b> action · <b>?</b> question</label><textarea id="n_${i.id}" data-k="${K.note(i)}" placeholder="Type as they talk…"></textarea></div></div>${extra}</section>`;
   }).join('');
   showValues();
   show('meeting');
 }
 // Put current values in the boxes without disturbing the one being typed in.
 function showValues() {
-  if (!M || !E) return;
-  document.querySelectorAll('#meeting [data-k]').forEach((el) => {
+  if (!E || !(M || X)) return;
+  document.querySelectorAll(`${M ? '#meeting' : '#event'} [data-k]`).forEach((el) => {
     const v = get(el.dataset.k);
     if (el.type === 'checkbox') { el.checked = !!v; return; }
     if (el.value === (v ?? '')) return;
@@ -405,7 +521,7 @@ function showValues() {
   });
   marks();
 }
-function marks() { for (const i of M.items) { const a = document.querySelector(`[data-nav="${i.id}"]`); if (a) a.classList.toggle('has', !!text(K.note(i))); } }
+function marks() { if (M) for (const i of M.items) { const a = document.querySelector(`[data-nav="${i.id}"]`); if (a) a.classList.toggle('has', !!text(K.note(i))); } }
 
 /* ---------- note rules ---------- */
 function parse(raw) {
@@ -517,7 +633,7 @@ const fileName = () => `${M.meeting.title.replace(/\s+meeting$/i, '')} ${mode ==
 document.addEventListener('input', onEdit);
 document.addEventListener('change', onEdit);
 function onEdit(e) {
-  const k = e.target.dataset && e.target.dataset.k; if (!k || !M) return;
+  const k = e.target.dataset && e.target.dataset.k; if (!k || !(M || X)) return;
   const v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
   if (v === get(k)) return; // "change" repeats what "input" already stored
   edit(k, v); marks();
@@ -530,7 +646,12 @@ document.addEventListener('click', (e) => {
   const act = e.target.dataset && e.target.dataset.act;
   if (act === 'signin') showSignIn(); else if (act === 'home') location.hash = '';
 });
-$('backBtn').addEventListener('click', () => { location.hash = ''; });
+for (const b of ['backBtn', 'eBackBtn']) $(b).addEventListener('click', () => { location.hash = ''; });
+$('newBtn').addEventListener('click', openNewForm);
+$('nCancel').addEventListener('click', closeNewForm);
+$('nEvent').addEventListener('change', eventChoice);
+$('nAgenda').addEventListener('input', countItems);
+$('newForm').addEventListener('submit', createMeeting);
 $('buildBtn').addEventListener('click', () => { build(); $('out').scrollIntoView({ behavior: 'smooth' }); });
 $('sumBtn').addEventListener('click', () => build('summary'));
 $('fullBtn').addEventListener('click', () => build('full'));
@@ -558,6 +679,7 @@ window.addEventListener('storage', (e) => {
   if (e.key.startsWith('mn:d:')) { const k = e.key.slice(5), d = e.newValue && JSON.parse(e.newValue); if (d) D.set(k, d); else D.delete(k); showValues(); status(); }
   if (M && e.newValue && e.key === 'mn:m:' + M.id) { M = JSON.parse(e.newValue); showValues(); }
   if (E && e.newValue && e.key === 'mn:ev:' + E.id) { E = JSON.parse(e.newValue); showValues(); }
+  if (X && e.newValue && e.key === 'mn:ea:' + X.id) { X = JSON.parse(e.newValue); showValues(); }
 });
 let lastWake = 0;
 async function wake() {
@@ -565,7 +687,7 @@ async function wake() {
   lastWake = Date.now();
   if (!hasSession) await readSession();
   if (waiting()) await flush();
-  const id = currentId(); if (id) refreshMeeting(id); else if (!$('home').hidden) refreshHome();
+  const id = currentId(), ev = currentEventId(); if (id) refreshMeeting(id); else if (ev) refreshEvent(ev); else if (!$('home').hidden) refreshHome();
 }
 
 /* ---------- sign in and out ---------- */
