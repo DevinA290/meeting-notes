@@ -1,0 +1,14 @@
+reference/
+seed/
+backups/
+screenshots/
+tmp/
+.env
+.env.*
+*.pdf
+*.seed.html
+meeting-workbook-seed.html
+supabase/.temp/
+supabase/.branches/
+.DS_Store
+node_modules/

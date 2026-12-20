@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; img-src 'self' data:; connect-src 'self' https://frspsvrczmqeznfienlj.supabase.co; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Meeting Notes</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f5e63'/%3E%3Cpath d='M9 10h14M9 16h14M9 22h8' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css?v=1">
+<script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js" integrity="sha384-FwcSWLQVADltHPNUvAcFYVAWQOxfo21+ooyn1d4/w2k41CctUzs4Fn9o3nO11RE7" crossorigin="anonymous"></script>
+<script defer src="app.js?v=1"></script>
+</head>
+<body>
+
+<!-- Sign in -->
+<section id="signin" class="wrap" hidden>
+  <div class="card narrow">
+    <h1>Meeting Notes</h1>
+    <p class="mute">Enter your email and you will get a one-time sign-in link. No password.</p>
+    <form id="signinForm">
+      <label for="email">Email</label>
+      <input id="email" type="email" autocomplete="email" required>
+      <button class="primary" id="signinBtn">Email me a link</button>
+    </form>
+    <p id="signinMsg" role="status"></p>
+  </div>
+</section>
+
+<!-- Home -->
+<section id="home" hidden>
+  <div class="bar"><div class="wrap">
+    <strong>Meeting Notes</strong><span class="sp"></span>
+    <span id="homeStatus" class="status"></span>
+    <button id="signoutBtn">Sign out</button>
+  </div></div>
+  <div class="wrap">
+    <header class="top"><h1>Meetings</h1></header>
+    <div id="homeBanner" class="flag" hidden></div>
+    <div id="meetingList"></div>
+  </div>
+</section>
+
+<!-- Meeting -->
+<section id="meeting" hidden>
+  <div class="bar"><div class="wrap">
+    <button id="backBtn" aria-label="All meetings" title="All meetings">←</button>
+    <nav id="nav" aria-label="Agenda items"></nav>
+    <span class="sp"></span>
+    <span id="saved" class="status" role="status"></span>
+    <button class="primary" id="buildBtn">Build summary</button>
+  </div></div>
+  <div class="wrap">
+    <div id="banner" class="flag" hidden></div>
+    <header class="top">
+      <h1 id="mTitle"></h1>
+      <p id="mSub"></p>
+    </header>
+
+    <section class="card" id="meta">
+      <div class="grid4" id="metaFields"></div>
+      <div class="legend" aria-label="How to type notes">
+        <span>Type freely in each notes box, one thought per line. Start a line with:</span>
+        <span><code>!</code> a decision</span>
+        <span><code>@Name:</code> an action item for that person</span>
+        <span><code>?</code> an open question</span>
+        <span>anything else = discussion</span>
+      </div>
+    </section>
+
+    <main id="items"></main>
+
+    <section class="card item" id="out" aria-live="polite">
+      <h2 id="outTitle">Summary to send</h2>
+      <div class="row">
+        <button class="primary" id="copyBtn">Copy</button>
+        <button id="dlBtn">Download .txt</button>
+        <button id="printBtn">Print</button>
+        <button id="sumBtn">Summary to send</button>
+        <button id="fullBtn">Full minutes (my record)</button>
+        <span id="outMsg">Built from everything above. Your raw notes stay untouched.</span>
+      </div>
+      <textarea id="minutes" readonly aria-label="Organized minutes"></textarea>
+    </section>
+    <p class="foot">Notes save on this device as you type, then sync to your private database. This page keeps working without a connection.</p>
+  </div>
+</section>
+
+<section id="loading" class="wrap"><p class="mute pad">Loading…</p></section>
+<pre id="printArea" aria-hidden="true"></pre>
+<noscript>This page needs JavaScript.</noscript>
+</body>
+</html>
