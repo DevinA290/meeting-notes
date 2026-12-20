@@ -1,7 +1,7 @@
 // Keeps the page itself available with no connection (for example, if a phone
 // reloads the tab mid-meeting). It stores only the site's own files and the
 // pinned library. Database traffic is never intercepted or cached here.
-const CACHE = 'meeting-notes-shell-v2';
+const CACHE = 'meeting-notes-shell-v3';
 const CDN = 'https://cdn.jsdelivr.net/npm/@supabase/';
 
 self.addEventListener('install', (e) => {
