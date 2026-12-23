@@ -1,13 +1,13 @@
 // Keeps the page itself available with no connection (for example, if a phone
 // reloads the tab mid-meeting). It stores only the site's own files and the
 // pinned library. Database traffic is never intercepted or cached here.
-const CACHE = 'meeting-notes-shell-v4';
+const CACHE = 'meeting-notes-shell-v5';
 const CDN = 'https://cdn.jsdelivr.net/npm/@supabase/';
 
 self.addEventListener('install', (e) => {
   e.waitUntil((async () => {
     const html = await (await fetch('./', { cache: 'no-cache' })).text();
-    const urls = ['./', ...[...html.matchAll(/(?:src|href)="((?:styles\.css|app\.js|https:\/\/cdn\.jsdelivr\.net\/)[^"]*)"/g)].map((m) => m[1])];
+    const urls = ['./', ...[...html.matchAll(/(?:src|href)="((?:styles\.css|app\.js|committee\.js|https:\/\/cdn\.jsdelivr\.net\/)[^"]*)"/g)].map((m) => m[1])];
     const c = await caches.open(CACHE);
     await Promise.all(urls.map(async (u) => {
       const r = await fetch(new Request(u, { cache: 'no-cache', mode: 'cors', credentials: 'omit' }));

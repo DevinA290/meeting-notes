@@ -8,9 +8,10 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; img-src 'self' data:; connect-src 'self' https://frspsvrczmqeznfienlj.supabase.co; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Meeting Notes</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f5e63'/%3E%3Cpath d='M9 10h14M9 16h14M9 22h8' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css?v=4">
+<link rel="stylesheet" href="styles.css?v=5">
 <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js" integrity="sha384-FwcSWLQVADltHPNUvAcFYVAWQOxfo21+ooyn1d4/w2k41CctUzs4Fn9o3nO11RE7" crossorigin="anonymous"></script>
-<script defer src="app.js?v=4"></script>
+<script defer src="committee.js?v=5"></script>
+<script defer src="app.js?v=5"></script>
 </head>
 <body>
 
@@ -18,14 +19,41 @@
 <section id="signin" class="wrap" hidden>
   <div class="card narrow">
     <h1>Meeting Notes</h1>
-    <p class="mute">Enter your email and you will get a one-time sign-in link. No password.</p>
+    <p class="mute">For the convention committee.</p>
+    <button class="primary" id="googleBtn">Sign in with Google</button>
     <form id="signinForm">
+      <p class="mute">Or get a one-time link by email:</p>
       <label for="email">Email</label>
       <input id="email" type="email" autocomplete="email" required>
-      <button class="primary" id="signinBtn">Email me a link</button>
+      <button id="signinBtn">Email me a link</button>
     </form>
     <p id="signinMsg" role="status"></p>
   </div>
+</section>
+
+<!-- Signed in, but not on the list -->
+<section id="notlisted" class="wrap" hidden>
+  <div class="card narrow">
+    <h1>Meeting Notes</h1>
+    <p id="contactLine"></p>
+    <button id="nlSignout">Sign out</button>
+  </div>
+</section>
+
+<!-- Committee pages: filled in by committee.js -->
+<section id="committee" hidden>
+  <div class="bar"><div class="wrap">
+    <a id="cHome" class="btn" href="#" aria-label="My meetings" title="My meetings">←</a>
+    <strong id="cEvent"></strong><span class="sp"></span>
+    <span id="cStatus" class="status" role="status"></span>
+    <nav id="cLinks" class="links" aria-label="More pages"></nav>
+  </div></div>
+  <nav id="cTabs" class="tabs" aria-label="Committee pages"></nav>
+  <div class="wrap">
+    <div id="cBanner" class="flag" role="alert" hidden></div>
+    <main id="cBody"></main>
+  </div>
+  <dialog id="cDialog"></dialog>
 </section>
 
 <!-- Home -->
@@ -77,9 +105,9 @@
       <div class="legend" aria-label="How to type notes">
         <span>Type freely in each notes box, one thought per line. Start a line with:</span>
         <span><code>!</code> a decision</span>
-        <span><code>@Name:</code> an action item for that person</span>
+        <span><code>@Name:</code> a follow-up for that person. The committee sees it after you press Build summary</span>
         <span><code>?</code> an open question</span>
-        <span>anything else = discussion</span>
+        <span>anything else = discussion, included in both outputs</span>
       </div>
     </section>
 
@@ -97,6 +125,21 @@
       </div>
       <textarea id="minutes" readonly aria-label="Organized minutes"></textarea>
     </section>
+
+    <section class="card item" id="share">
+      <h2>Summary for the committee</h2>
+      <p id="sumState" class="mute"></p>
+      <div id="sumNotice" class="flag" hidden></div>
+      <textarea id="sumText" aria-label="Summary for the committee" placeholder="Paste or write the final summary here."></textarea>
+      <div class="row">
+        <button class="primary" id="shareBtn">Share with committee</button>
+        <button id="draftBtn">Save draft</button>
+        <button id="unshareBtn" hidden>Stop sharing</button>
+        <button id="useBtn">Start from my notes</button>
+        <span id="sumMsg" role="status"></span>
+      </div>
+      <p class="mute">Your notes themselves are never shown to the committee.</p>
+    </section>
     <p class="foot">Notes save on this device as you type, then sync to your private database. This page keeps working without a connection.</p>
   </div>
 </section>
@@ -111,6 +154,7 @@
   <div class="wrap">
     <div id="eventBanner" class="flag" hidden></div>
     <header class="top"><h1 id="eTitle"></h1><p id="eNotes"></p></header>
+    <p><a id="eSetup">Set up the committee pages for this event</a></p>
     <section class="card"><h2>Open action items</h2>
       <p class="mute">From every meeting in this event. Tick one to mark it done.</p>
       <div id="eActions" class="chk"></div>

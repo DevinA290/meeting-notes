@@ -4,9 +4,8 @@
 //   node tools/new-meeting.mjs followup <event id> <date>  open items from the last meeting before <date>
 //   node tools/new-meeting.mjs check <draft.json>          validate and print a readable preview
 //   node tools/new-meeting.mjs insert <draft.json>         validate, then add the meeting
-import fs from 'node:fs'; import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { env, parseNotes, rest, root } from './lib.mjs';
+import fs from 'node:fs';
+import { copiedRuns, env, parseNotes, rest } from './lib.mjs';
 
 const SITE = 'https://devina290.github.io/meeting-notes/';
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -14,9 +13,9 @@ const get = async (p) => (await rest('GET', p)).body;
 const letterFor = (n) => (n >= 26 ? letterFor(Math.floor(n / 26) - 1) : '') + String.fromCharCode(65 + (n % 26));
 
 async function events() {
-  for (const e of await get('events?select=id,name,year,meetings(title,meeting_date,status,note_taker,location),roster_entries(id),checklist_entries(id)&order=created_at.desc')) {
+  for (const e of await get('events?select=id,name,year,meetings(title,meeting_date,status,note_taker,location),roster_entries(id),departments(id),checklist_entries(id,list_key)&order=created_at.desc')) {
     const last = e.meetings.sort((a, b) => b.meeting_date.localeCompare(a.meeting_date))[0];
-    console.log(`${e.id}  ${e.name}\n    roster ${e.roster_entries.length}, checklist ${e.checklist_entries.length}, meetings ${e.meetings.length}${last ? `; last: ${last.title}, ${last.meeting_date} (${last.status}), note taker: ${last.note_taker || '-'}` : ''}`);
+    console.log(`${e.id}  ${e.name}\n    roster ${e.departments.length || e.roster_entries.length}, checklist ${e.checklist_entries.filter((c) => c.list_key === 'committee').length}, meetings ${e.meetings.length}${last ? `; last: ${last.title}, ${last.meeting_date} (${last.status}), note taker: ${last.note_taker || '-'}` : ''}`);
   }
 }
 
@@ -32,20 +31,6 @@ async function followup(eventId, before) {
   }
   const groups = []; if (acts.length) groups.push(['Open action items', acts]); if (questions.length) groups.push(['Open questions', questions]);
   return groups.length ? { letter: '0', title: 'Follow-up from last meeting', refs: `${last.title}, ${last.meeting_date}`, flag: '', talking_points: groups, field_defs: [], kind: 'normal' } : null;
-}
-
-// Long word-for-word runs shared with a reference PDF mean a paragraph was copied.
-function copiedRuns(items) {
-  const dir = path.join(root, 'reference'), RUN = 12, words = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
-  const pdfs = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /\.pdf$/i.test(f)) : [], seen = new Map(), skipped = [];
-  for (const f of pdfs) {
-    try { const w = words(execFileSync('pdftotext', ['-q', path.join(dir, f), '-'], { maxBuffer: 1e8 }).toString()); for (let i = 0; i + RUN <= w.length; i++) seen.set(w.slice(i, i + RUN).join(' '), f); } catch { skipped.push(f); }
-  }
-  const hits = [];
-  for (const i of items) for (const [, pts] of i.talking_points || []) for (const [ref, t] of pts) {
-    const w = words(t || ''); for (let k = 0; k + RUN <= w.length; k++) { const f = seen.get(w.slice(k, k + RUN).join(' ')); if (f) { hits.push(`"${ref || t.slice(0, 30)}" in "${i.title}" repeats ${RUN}+ words in a row from ${f}`); break; } }
-  }
-  return { hits, skipped };
 }
 
 function load(file) {
@@ -71,7 +56,7 @@ function load(file) {
     bad(new Set(i.field_defs.map((f) => f[0])).size !== i.field_defs.length, `${at}: field key used twice`);
   }
   if (errs.length) throw new Error('The draft has problems:\n  - ' + errs.join('\n  - '));
-  const { hits, skipped } = copiedRuns(d.items);
+  const { hits, skipped } = copiedRuns(d.items.flatMap((i) => (i.talking_points || []).flatMap(([, pts]) => pts.map(([ref, t]) => [`"${ref || t.slice(0, 30)}" in "${i.title}"`, t]))));
   if (skipped.length) console.log(`Note: could not check wording against ${skipped.join(', ')} (is pdftotext installed?)`);
   if (hits.length) throw new Error('Rewrite these in your own words:\n  - ' + hits.join('\n  - '));
   return d;
@@ -104,11 +89,12 @@ async function insert(d) {
   try {
     if (!eventId) {
       const { name, short_name = '', year = null, notes = '' } = d.event.new, from = d.event.copy_lists_from;
-      const [src] = from ? await get(`events?select=checklist_title,roster_entries(position,role_name,oversight_group),checklist_entries(position,section,text,ref)&id=eq.${from}`) : [];
+      const [src] = from ? await get(`events?select=checklist_title,roster_entries(position,role_name,oversight_group),departments(position,name,group_key),checklist_entries(list_key,position,section,text,ref)&id=eq.${from}`) : [];
       if (from && !src) throw new Error('copy_lists_from: that event does not exist');
       [made] = (await rest('POST', 'events', { name, short_name, year, notes, ...(src ? { checklist_title: src.checklist_title } : {}) })).body; eventId = made.id;
       // The same roles and checklist lines, with no names and nothing ticked.
-      if (src?.roster_entries.length) await rest('POST', 'roster_entries', src.roster_entries.map((r) => ({ ...r, event_id: eventId })));
+      if (src?.departments.length) await rest('POST', 'departments', src.departments.map((x) => ({ ...x, event_id: eventId })));
+      else if (src?.roster_entries.length) await rest('POST', 'roster_entries', src.roster_entries.map((r) => ({ ...r, event_id: eventId })));
       if (src?.checklist_entries.length) await rest('POST', 'checklist_entries', src.checklist_entries.map((c) => ({ ...c, event_id: eventId })));
     }
     const { title, meeting_date, start_time, location = '', source_note = '', note_taker = '', present = '' } = d.meeting;

@@ -10,6 +10,8 @@ const KEEP = 30, PAGE = 1000;
 const DIR = process.env.BACKUP_DIR || path.join(os.homedir(), 'backups', 'meeting-notes');
 const NAME = /^meeting-notes-\d{4}-\d{2}-\d{2}\.json$/;
 const MUST_HAVE = ['events', 'meetings', 'agenda_items', 'item_notes', 'item_note_versions', 'item_field_values', 'roster_entries', 'checklist_entries', 'action_items'];
+// Also required once the committee workspace is in the database.
+const COMMITTEE = ['members', 'member_logins', 'member_departments', 'departments', 'department_people', 'checklist_owners', 'action_item_owners', 'meeting_summaries', 'activity_log'];
 const log = (s) => console.log(`${new Date().toLocaleString('sv-SE')} ${s}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -23,7 +25,7 @@ async function main() {
   // Ask the database which tables exist, so tables added later are included.
   const { body: api } = await read('');
   const tables = Object.keys(api.paths).map((p) => p.slice(1)).filter((p) => p && !p.startsWith('rpc/')).sort();
-  const missing = MUST_HAVE.filter((t) => !tables.includes(t));
+  const missing = [...MUST_HAVE, ...(tables.includes('members') ? COMMITTEE : [])].filter((t) => !tables.includes(t));
   if (missing.length) throw new Error('Tables missing: ' + missing.join(', '));
 
   const out = { exported_at: new Date().toISOString(), counts: {}, tables: {} };

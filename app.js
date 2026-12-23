@@ -7,7 +7,10 @@
    2. About a second after typing stops, pending cells go to the database.
    3. A pending cell is removed only after the database returns the saved row.
    A copy of each opened meeting and event is also kept locally (mn:m:, mn:ev:,
-   mn:ea:), so the page works with no connection, including Build summary. */
+   mn:ea:), so the page works with no connection, including Build summary.
+
+   This file is the owner's side: meetings, notes and sign-in. The pages the
+   whole committee uses are in committee.js. */
 (() => {
 'use strict';
 
@@ -48,6 +51,24 @@ const sb = window.supabase ? window.supabase.createClient(SB_URL, SB_KEY, {
   global: { fetch: timedFetch },
 }) : null;
 let hasSession = false;
+
+/* ---------- who is signed in ---------- */
+// { owner, contact, events: [...] } from the database. The page only uses it to pick
+// a screen; row level security decides what can be read.
+let access = ls.get('mn:access');
+function role() {
+  if (access) return access.owner ? 'owner' : access.events.length ? 'member' : 'none';
+  return ls.get('mn:events') ? 'owner' : null; // a device used before roles existed
+}
+async function refreshAccess() {
+  if (!sb || !hasSession) return;
+  try {
+    const { data, error } = await ask(sb.rpc('my_access'));
+    if (error || !data || !hasSession) return;
+    access = data; ls.set('mn:access', data);
+    if (role() === 'none') for (const k of ls.keys('mn:co:')) ls.del(k);
+  } catch (e) { failed = true; }
+}
 
 /* ---------- current meeting and pending edits ---------- */
 let M = null;               // { id, meeting, items: [{..., note:{v,u}, fields:{key:{v,u}}}] }
@@ -202,14 +223,14 @@ function flush() {
   if (flushing) return flushing;
   flushing = doFlush().finally(() => {
     flushing = null; firstEditAt = 0;
-    if (waiting() && hasSession) { if (!timer) schedule(failed || refused ? RETRY_DELAY : SYNC_DELAY); }
+    if (waiting() && hasSession && role() === 'owner') { if (!timer) schedule(failed || refused ? RETRY_DELAY : SYNC_DELAY); }
     status();
   });
   status();
   return flushing;
 }
 async function doFlush() {
-  if (!sb || !hasSession) return;
+  if (!sb || !hasSession || role() !== 'owner') return;
   refused = false;
   try {
     if (waiting()) {
@@ -256,16 +277,24 @@ function status() {
 }
 
 /* ---------- loading ---------- */
-const MEETING_QUERY = '*, events(*, roster_entries(*), checklist_entries(*)), agenda_items(*, item_notes(raw_text, updated_at), item_field_values(field_key, value, updated_at))';
+const EVENT_LISTS = 'roster_entries(*), checklist_entries(*), departments(*, department_people(*))';
+const MEETING_QUERY = `*, events(*, ${EVENT_LISTS}), agenda_items(*, item_notes(raw_text, updated_at), item_field_values(field_key, value, updated_at))`;
 const byPosition = (a, b) => a.position - b.position;
 const one = (x) => (Array.isArray(x) ? x[0] : x);
+// Splits an event row into the event and its lists. The meeting screen shows only the committee's own checklist.
+function openEventRow({ roster_entries: roster, checklist_entries: checklist, departments, ...event }) {
+  return {
+    id: event.id, event, roster: roster.sort(byPosition),
+    checklist: checklist.filter((c) => c.list_key === 'committee').sort(byPosition),
+    departments: departments.sort(byPosition).map((d) => ({ ...d, department_people: d.department_people.sort(Committee.byPlace) })),
+  };
+}
 
 async function fetchMeeting(id) {
   const { data, error } = await ask(sb.from('meetings').select(MEETING_QUERY).eq('id', id).maybeSingle());
   if (error) throw new Offline(error.message);
   if (!data) return null;
   const { events: ev, agenda_items: items, ...meeting } = data;
-  const { roster_entries: roster, checklist_entries: checklist, ...event } = ev;
   return {
     m: {
       id: meeting.id, meeting,
@@ -275,7 +304,7 @@ async function fetchMeeting(id) {
         fields: Object.fromEntries((f || []).map((x) => [x.field_key, { v: x.value, u: x.updated_at }])),
       })),
     },
-    ev: { id: event.id, event, roster: roster.sort(byPosition), checklist: checklist.sort(byPosition) },
+    ev: openEventRow(ev),
   };
 }
 function cellKeys(m, ev) {
@@ -289,7 +318,7 @@ function eventKeys(ev) {
 // Everything that decides the page layout, as opposed to the values in the boxes.
 const shape = (m, ev) => JSON.stringify([m.meeting.title, m.meeting.meeting_date, m.meeting.start_time, m.meeting.location, m.meeting.source_note, ev.event.name, ev.event.short_name,
   m.items.map((i) => [i.id, i.letter, i.title, i.refs, i.flag, i.talking_points, i.field_defs, i.kind]),
-  ev.roster.map((r) => [r.id, r.role_name, r.oversight_group]), ev.checklist.map((c) => [c.id, c.section, c.text, c.ref])]);
+  ev.roster.map((r) => [r.id, r.role_name, r.oversight_group]), ev.checklist.map((c) => [c.id, c.section, c.text, c.ref, c.status === 'not_applicable']), ev.departments]);
 
 // Fold fresh server data in without losing anything typed here in the meantime.
 function mergeCells(keys, m, ev, acts, began) {
@@ -312,15 +341,17 @@ async function refreshMeeting(id) {
   const same = M && E && shape(M, E) === shape(got.m, got.ev);
   M = got.m; E = got.ev; cacheCurrent();
   if (same) showValues(); else renderMeeting();
+  refreshSummary(id);
   status();
   if (waiting()) schedule(0);
 }
 
 /* ---------- screens ---------- */
-function show(id) { for (const s of ['signin', 'home', 'meeting', 'event', 'loading']) $(s).hidden = s !== id; }
+function show(id) { for (const s of ['signin', 'home', 'meeting', 'event', 'committee', 'notlisted', 'loading']) $(s).hidden = s !== id; }
 const hashId = (kind) => { const m = location.hash.match(/^#([me])=([0-9a-f-]{36})$/); return m && m[1] === kind ? m[2] : null; };
 const currentId = () => hashId('m'), currentEventId = () => hashId('e');
-const onHome = () => !currentId() && !currentEventId();
+const committeeHash = () => { const m = location.hash.match(/^#c=([0-9a-f-]{36})(?:\/([a-z-]+))?(?:\/([0-9a-f-]{36}))?$/); return m && { event: m[1], tab: m[2], item: m[3] }; };
+const onHome = () => role() === 'owner' && !currentId() && !currentEventId() && !committeeHash();
 
 const longDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }); };
 const shortDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); };
@@ -328,6 +359,14 @@ const clockTime = (t) => { if (!t) return ''; const [h, m] = t.split(':').map(Nu
 const eventLabel = () => E.event.short_name || E.event.name;
 
 function route() {
+  const who = role(), page = committeeHash();
+  if (who !== 'owner' || page) {
+    M = E = X = null;
+    if (who === 'none') { $('contactLine').textContent = `You are not on the committee list.${access.contact ? ` Contact ${access.contact}.` : ''}`; show('notlisted'); } else if (who) Committee.open(page || {}, access);
+    else showMissing(true);
+    return;
+  }
+  Committee.close();
   const id = currentId(), eventId = currentEventId();
   $('banner').hidden = true; delete $('banner').dataset.copy;
   if (eventId) { openEvent(eventId); return; }
@@ -351,7 +390,7 @@ function openHome() { document.title = 'Meeting Notes'; renderHome(ls.get('mn:ev
 const newestFirst = (a, b) => (b.meeting_date + (b.start_time || '')).localeCompare(a.meeting_date + (a.start_time || ''));
 function renderHome(events) {
   if (!events) { $('meetingList').innerHTML = '<p class="mute">Loading…</p>'; return; }
-  $('meetingList').innerHTML = events.length ? events.map((ev) => `<section class="group"><div class="ghead"><h2>${esc(ev.name)}</h2><a href="#e=${esc(ev.id)}">Roster, checklist and open action items</a></div>
+  $('meetingList').innerHTML = events.length ? events.map((ev) => `<section class="group"><div class="ghead"><h2>${esc(ev.name)}</h2>${(ev.members || []).length ? `<a href="#c=${esc(ev.id)}">Committee pages</a>` : `<a href="#e=${esc(ev.id)}">Roster, checklist and open action items</a>`}</div>
     ${ev.meetings.map((m) => {
     const d = D.get(`meetings|${m.id}|status`), st = d ? d.v : m.status;
     return `<a class="card mrow" href="#m=${esc(m.id)}"><span class="when">${esc(shortDate(m.meeting_date))}${m.start_time ? ' · ' + esc(clockTime(m.start_time)) : ''}</span>
@@ -361,8 +400,9 @@ function renderHome(events) {
 async function refreshHome() {
   if (!sb || !hasSession) return;
   try {
-    const { data, error } = await ask(sb.from('events').select('id, name, created_at, meetings(id, title, meeting_date, start_time, location, note_taker, status)'));
+    const { data, error } = await ask(sb.from('events').select('id, name, created_at, members(id), meetings(id, title, meeting_date, start_time, location, note_taker, status)'));
     if (error) throw new Offline(error.message);
+    if (!hasSession) return;
     failed = false;
     for (const ev of data) ev.meetings.sort(newestFirst);
     // Events with the newest meeting first; events without meetings last.
@@ -426,7 +466,7 @@ async function refreshEvent(id) {
   let ev, acts;
   try {
     const [a, b] = await Promise.all([
-      ask(sb.from('events').select('*, roster_entries(*), checklist_entries(*)').eq('id', id).maybeSingle()),
+      ask(sb.from('events').select(`*, ${EVENT_LISTS}`).eq('id', id).maybeSingle()),
       ask(sb.from('action_items').select('id, owner, text, done, updated_at, agenda_items(letter), meetings!inner(id, title, meeting_date, event_id)').eq('meetings.event_id', id).eq('done', false)),
     ]);
     if (a.error || b.error) throw new Offline((a.error || b.error).message);
@@ -435,14 +475,13 @@ async function refreshEvent(id) {
   failed = false;
   if (currentEventId() !== id) return;
   if (!ev) { showMissing(false); return; }
-  const { roster_entries: roster, checklist_entries: checklist, ...event } = ev;
-  const freshE = { id, event, roster: roster.sort(byPosition), checklist: checklist.sort(byPosition) };
+  const freshE = openEventRow(ev);
   const freshX = { id, rows: acts };
   // Items ticked during this visit stay on screen, so a slip can be undone.
   if (X) for (const a of X.rows) if (get(K.action(a)) && touched.has(K.action(a)) && !acts.some((r) => r.id === a.id)) acts.push(a);
   acts.sort((x, y) => y.meetings.meeting_date.localeCompare(x.meetings.meeting_date) || x.owner.localeCompare(y.owner) || x.text.localeCompare(y.text));
   mergeCells([...eventKeys(freshE), ...acts.map((a) => K.action(a))], null, freshE, freshX, began);
-  const look = (e, x) => JSON.stringify([!!x.unknown, e.event.name, e.roster.map((r) => [r.id, r.role_name, r.oversight_group]), e.checklist.map((c) => [c.id, c.section, c.text, c.ref]), x.rows.map((a) => [a.id, a.owner, a.text])]);
+  const look = (e, x) => JSON.stringify([!!x.unknown, e.event.name, e.roster.map((r) => [r.id, r.role_name, r.oversight_group]), e.checklist.map((c) => [c.id, c.section, c.text, c.ref]), e.departments, x.rows.map((a) => [a.id, a.owner, a.text])]);
   const same = E && X && look(E, X) === look(freshE, freshX);
   E = freshE; X = freshX; cacheCurrent();
   if (same) showValues(); else renderEvent();
@@ -468,13 +507,19 @@ function renderEvent() {
   $('eActions').innerHTML = byMeeting.size ? [...byMeeting.values()].map((rows) => `<h3><a href="#m=${esc(rows[0].meetings.id)}">${esc(rows[0].meetings.title)} — ${esc(shortDate(rows[0].meetings.meeting_date))}</a></h3>${rows.map((a) => `<input type="checkbox" id="a_${a.id}" data-k="${K.action(a)}"><label for="a_${a.id}"><b>${esc(a.owner)}:</b> ${esc(a.text)}${a.agenda_items ? ` <small>[${esc(a.agenda_items.letter)}]</small>` : ''}</label>`).join('')}`).join('') : '';
   $('eNoActions').hidden = !!byMeeting.size;
   $('eNoActions').textContent = X.unknown ? 'Open action items will appear once there is a connection.' : 'Nothing open. Lines that start with @Name: show up here after you press Build summary in a meeting.';
-  $('eRoster').innerHTML = E.roster.length ? rosterTable() : '<p class="mute">No roster for this event yet.</p>';
+  $('eSetup').href = `#c=${E.id}/members`;
+  $('eRoster').innerHTML = E.roster.length || hasDepartments() ? rosterTable() : '<p class="mute">No roster for this event yet.</p>';
   $('eCheckTitle').textContent = E.event.checklist_title;
   $('eChecklist').innerHTML = E.checklist.length ? checklistBoxes() : '<p class="mute">No checklist for this event yet.</p>';
   showValues(); show('event');
 }
 
+// Once an event has departments, they replace the free-text roster and are edited on the Departments page.
+const hasDepartments = () => !!(E.departments || []).length;
+const serving = (d) => d.department_people.filter((p) => p.position_key !== 'former');
+const personText = (p) => `${p.name} (${[Committee.POSITIONS[p.position_key], p.duty].filter(Boolean).join(', ')}${p.contact_status === 'not_contacted' ? '' : ', ' + Committee.CONTACT[p.contact_status].toLowerCase()})`;
 function rosterTable() {
+  if (hasDepartments()) return `<div class="tw deps"><table><tbody>${E.departments.map((d) => `<tr><td class="dn">${esc(d.name)}<small>${esc(Committee.GROUPS[d.group_key])}</small></td><td>${serving(d).map((p) => esc(personText(p))).join('<br>') || `<span class="mute">${esc(d.note || 'Open')}</span>`}</td></tr>`).join('')}</tbody></table></div><p><a href="#c=${esc(E.id)}/departments">Change names and statuses on the Departments page</a></p>`;
   return `<div class="tw"><table><thead><tr><th>Department</th><th>Overseer</th><th>Assistant(s)</th><th>Status</th></tr></thead><tbody>${E.roster.map((r) => `<tr><td class="dn">${esc(r.role_name)}<small>${esc(r.oversight_group)}</small></td>
     <td><input placeholder="Overseer" aria-label="${esc(r.role_name)} overseer" data-k="${K.roster(r, 'overseer')}"></td><td><input placeholder="Assistant(s)" aria-label="${esc(r.role_name)} assistant" data-k="${K.roster(r, 'assistant')}"></td>
     <td><select aria-label="${esc(r.role_name)} status" data-k="${K.roster(r, 'status')}">${ROSTER_STATUS.map((s) => `<option>${s}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>`;
@@ -483,7 +528,7 @@ function checklistBoxes() {
   let section = null;
   return `<div class="chk">${E.checklist.map((c) => {
     const head = c.section !== section ? `<h3>${esc(section = c.section)}</h3>` : '';
-    return `${head}<input type="checkbox" id="c_${c.id}" data-k="${K.check(c)}"><label for="c_${c.id}">${esc(c.text)}${c.ref ? ` <small>(${esc(c.ref)})</small>` : ''}</label>`;
+    return `${head}<input type="checkbox" id="c_${c.id}" data-k="${K.check(c)}"><label for="c_${c.id}">${esc(c.text)}${c.ref ? ` <small>(${esc(c.ref)})</small>` : ''}${c.status === 'not_applicable' ? ' <small>Does not apply</small>' : ''}</label>`;
   }).join('')}</div>`;
 }
 
@@ -505,7 +550,7 @@ function renderMeeting() {
       ${i.flag ? `<div class="flag">${esc(i.flag)}</div>` : ''}
       <div class="cols${pts ? '' : ' solo'}"><div class="pts">${pts}</div><div class="notes">${fields}<label for="n_${i.id}">Notes for ${esc(i.letter)} — <b>!</b> decision · <b>@Name:</b> action · <b>?</b> question</label><textarea id="n_${i.id}" data-k="${K.note(i)}" placeholder="Type as they talk…"></textarea></div></div>${extra}</section>`;
   }).join('');
-  showValues();
+  showValues(); showSummary();
   show('meeting');
 }
 // Put current values in the boxes without disturbing the one being typed in.
@@ -562,7 +607,10 @@ function buildFull() {
   owners.forEach((o) => { L.push(o); by[o].forEach((x) => L.push('   ☐ ' + x)); });
   if (hasKind('roster')) {
     hr('Department assignments'); let grp = '';
-    roster().forEach((r) => {
+    if (hasDepartments()) E.departments.forEach((d) => {
+      if (d.group_key !== grp) { grp = d.group_key; L.push('Under: ' + Committee.GROUPS[grp]); }
+      L.push('   ' + d.name + ': ' + (serving(d).map(personText).join('; ') || '— open —') + (d.note ? ` · ${d.note}` : ''));
+    }); else roster().forEach((r) => {
       if (r.group !== grp) { grp = r.group; L.push('Under: ' + grp); }
       L.push('   ' + r.name + ': ' + (r.o || '— open —') + (r.a ? ' · Assistant: ' + r.a : '') + (r.s ? `  (${r.s})` : ''));
     });
@@ -582,7 +630,7 @@ function buildFull() {
     hr(E.event.checklist_title); let section = null;
     E.checklist.forEach((c) => {
       if (c.section !== section) { section = c.section; L.push(section); }
-      L.push('   ' + (get(K.check(c)) ? '[x] ' : '[ ] ') + c.text + (c.ref ? ` (${c.ref})` : ''));
+      L.push('   ' + (get(K.check(c)) ? '[x] ' : c.status === 'not_applicable' ? '[does not apply] ' : '[ ] ') + c.text + (c.ref ? ` (${c.ref})` : ''));
     });
   }
   return L.join('\n');
@@ -591,14 +639,21 @@ function buildSummary() {
   const m = M.meeting, L = [], acts = {}, v = (c) => text(K.meeting(c));
   L.push(`${m.title.toUpperCase()} — SUMMARY OF DECISIONS`, `${eventLabel()} · ${longDate(m.meeting_date)}`, 'Present: ' + (v('present') || '—'));
   if (v('absent')) L.push('Absent / on Zoom: ' + v('absent'));
+  if (v('started') || v('ended')) L.push('Time: ' + (v('started') || '—') + (v('ended') ? ' to ' + v('ended') : ''));
   M.items.forEach((i) => {
     const p = parse(get(K.note(i))), B = [];
     p.dec.forEach((d) => B.push('   • ' + d));
+    // Plain lines always follow the decisions: nothing typed may be left out.
+    p.note.forEach((n) => B.push('   - ' + n));
     fieldLines(i).forEach(([label, val]) => B.push(`   • ${label}: ${val}`));
     if (i.kind === 'roster') {
       const open = []; let grp = '';
-      roster().forEach((r) => {
-        if (r.s === 'Not needed') return;
+      if (hasDepartments()) E.departments.forEach((d) => {
+        if (!serving(d).length) { open.push(d.name + (d.note ? ` (${d.note})` : '')); return; }
+        if (d.group_key !== grp) { grp = d.group_key; B.push(`   Under ${Committee.GROUPS[grp]}:`); }
+        B.push('      ' + d.name + ': ' + serving(d).map(personText).join('; '));
+      }); else roster().forEach((r) => {
+        if (r.s === 'Not needed' && !r.o && !r.a) return;
         if (!r.o && !r.a) { open.push(r.name); return; }
         if (r.group !== grp) { grp = r.group; B.push(`   Under ${grp}:`); }
         B.push('      ' + r.name + ': ' + (r.o || '(overseer open)') + (r.a ? ' · Assistant: ' + r.a : '') + (r.s ? `  (${r.s})` : ''));
@@ -622,10 +677,54 @@ function build(m) {
   $('out').classList.add('on');
   $('outTitle').textContent = full ? 'Full minutes (my record)' : 'Summary to send';
   $('sumBtn').setAttribute('aria-pressed', !full); $('fullBtn').setAttribute('aria-pressed', full);
-  $('outMsg').textContent = 'Built ' + clock() + (full ? '. Includes discussion notes and the checklist.' : '. Decisions, names, dates and follow-ups only.');
+  $('outMsg').textContent = 'Built ' + clock() + (full ? '. Includes discussion notes and the checklist.' : '. Everything you typed, with decisions first in each item.');
   // Store the "@Name:" lines as action items once there is a connection.
   ls.set('mn:a:' + M.id, M.items.flatMap((i) => parse(get(K.note(i))).act.map((a) => ({ agenda_item_id: i.id, owner: a.who, text: a.what }))));
   schedule();
+}
+/* ---------- the final summary the committee sees ---------- */
+// Text typed here is kept on this device (mn:s:<meeting id>) until it is saved.
+let sum = null; // { id: meeting id, row: saved row or null, loaded }
+const typedSummary = () => ls.get('mn:s:' + M.id);
+function showSummary() {
+  if (!M) return;
+  if (!sum || sum.id !== M.id) { sum = { id: M.id, row: null, loaded: false }; $('sumNotice').hidden = true; }
+  const typed = typedSummary(), row = sum.row, box = $('sumText'), v = typed ? typed.v : row ? row.body : '';
+  if (box.value !== v) box.value = v;
+  const shared = row && row.shared_at;
+  $('shareBtn').textContent = shared ? 'Save and update for the committee' : 'Share with committee';
+  $('draftBtn').hidden = !!shared; $('unshareBtn').hidden = !shared;
+  $('sumState').textContent = (shared ? `The committee can read this. Shared ${new Date(row.shared_at).toLocaleDateString('en-US', { month: 'long', day: 'numeric' })}.` : 'Only you can see this until you press Share with committee.') + (typed ? ' You have changes that are not saved yet.' : '');
+  if (typed && sum.loaded && (row ? row.body : '') !== typed.b) {
+    $('sumNotice').innerHTML = '<details><summary>The saved summary changed after you started typing. Your text is in the box. Show the saved one.</summary><pre></pre></details>';
+    $('sumNotice').querySelector('pre').textContent = row ? row.body : '(empty)'; $('sumNotice').hidden = false;
+  } else $('sumNotice').hidden = true;
+}
+async function refreshSummary(id) {
+  try {
+    const { data, error } = await ask(sb.from('meeting_summaries').select('*').eq('meeting_id', id).maybeSingle());
+    if (error || !M || M.id !== id) return;
+    sum = { id, row: data, loaded: true }; showSummary();
+  } catch (e) { /* the text on this device stays */ }
+}
+async function saveSummary(change, done) {
+  const body = $('sumText').value, id = M.id, msg = $('sumMsg');
+  if (!hasSession || !sum.loaded) { msg.textContent = 'No connection. Your text is kept on this device.'; refreshSummary(id); return; }
+  if (change.shared_at && !body.trim()) { msg.textContent = 'The box is empty.'; return; }
+  msg.textContent = 'Saving…';
+  try {
+    // Save only over the version seen here, so a newer one is never replaced unseen.
+    const q = sum.row ? sb.from('meeting_summaries').update({ body, ...change }).eq('id', sum.row.id).eq('updated_at', sum.row.updated_at)
+      : sb.from('meeting_summaries').insert({ event_id: M.meeting.event_id, meeting_id: id, body, ...change });
+    const { data, error } = await ask(q.select());
+    if (M && M.id === id && data && data.length) {
+      const t = ls.get('mn:s:' + id); if (t && t.v === body) ls.del('mn:s:' + id); else if (t) ls.set('mn:s:' + id, { v: t.v, b: body });
+      sum.row = data[0]; showSummary(); msg.textContent = done + ' ' + clock(); return;
+    }
+    if (error) console.warn('Summary not saved:', error.message);
+    msg.textContent = 'Not saved: it was changed somewhere else. Compare the two below, then press the button again.';
+    ls.set('mn:s:' + id, { v: body, b: sum.row ? sum.row.body : '' }); await refreshSummary(id);
+  } catch (e) { msg.textContent = 'No connection. Your text is kept on this device.'; }
 }
 const fileName = () => `${M.meeting.title.replace(/\s+meeting$/i, '')} ${mode === 'full' ? 'minutes' : 'summary'} ${M.meeting.meeting_date}.txt`.replace(/[\\/:*?"<>|]/g, '-');
 
@@ -665,6 +764,15 @@ $('dlBtn').addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
   $('outMsg').textContent = 'Downloaded ' + a.download;
 });
+$('sumText').addEventListener('input', () => { const t = typedSummary(); ls.set('mn:s:' + M.id, { v: $('sumText').value, b: t ? t.b : sum.row ? sum.row.body : '' }); showSummary(); });
+$('useBtn').addEventListener('click', () => {
+  if ($('sumText').value.trim() && !window.confirm('Replace the text in this box with the summary built from your notes?')) return;
+  $('sumText').value = buildSummary(); $('sumText').dispatchEvent(new Event('input', { bubbles: true }));
+  $('sumMsg').textContent = 'This has every line you typed. Take out anything private before you share it.';
+});
+$('draftBtn').addEventListener('click', () => saveSummary({}, 'Draft saved'));
+$('shareBtn').addEventListener('click', () => saveSummary({ shared_at: sum.row && sum.row.shared_at ? sum.row.shared_at : new Date().toISOString() }, 'Shared'));
+$('unshareBtn').addEventListener('click', () => saveSummary({ shared_at: null }, 'The committee can no longer read it.'));
 $('printBtn').addEventListener('click', () => { $('printArea').textContent = $('minutes').value; document.body.classList.add('printing'); window.print(); });
 window.addEventListener('afterprint', () => document.body.classList.remove('printing'));
 
@@ -686,6 +794,9 @@ async function wake() {
   if (!signedInBefore() || Date.now() - lastWake < 1500) return;
   lastWake = Date.now();
   if (!hasSession) await readSession();
+  const before = JSON.stringify(access); await refreshAccess();
+  if (JSON.stringify(access) !== before) { route(); return; }
+  if (role() !== 'owner' || committeeHash()) { Committee.refresh(); if (role() === 'owner' && waiting()) flush(); return; }
   if (waiting()) await flush();
   const id = currentId(), ev = currentEventId(); if (id) refreshMeeting(id); else if (ev) refreshEvent(ev); else if (!$('home').hidden) refreshHome();
 }
@@ -712,8 +823,29 @@ $('signinForm').addEventListener('submit', async (e) => {
   else if (error.status >= 400 && error.status < 500) msg.textContent = 'That email cannot sign in here.';
   else msg.textContent = 'Could not send the email. Check the connection and try again.';
 });
+$('googleBtn').addEventListener('click', async () => {
+  if (!sb) { $('signinMsg').textContent = 'No connection. Reload the page when you are online.'; return; }
+  $('signinMsg').textContent = 'Opening Google…';
+  const { error } = await sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname, queryParams: { prompt: 'select_account' } } });
+  if (error) $('signinMsg').textContent = 'Could not open Google. Check the connection and try again.';
+});
+// A reply that arrives after signing out must not put anything back on the device.
+function forgetSession() { hasSession = false; access = { owner: false, events: [] }; Committee.close(); }
+// Someone else signing out on the owner's device must not take unsaved notes with him.
+async function signOutMember() {
+  try { await sb.auth.signOut({ scope: 'local' }); } catch (e) { /* cleared below */ }
+  forgetSession();
+  const keep = waiting() || ls.keys('mn:s:').length;
+  for (const k of [...(keep ? ['mn:user', 'mn:access', ...ls.keys('mn:co:')] : ls.keys('mn:')), ...ls.keys(AUTH_STORE)]) ls.del(k);
+  location.replace(location.pathname);
+}
+$('nlSignout').addEventListener('click', signOutMember);
 $('signoutBtn').addEventListener('click', async () => {
   const btn = $('signoutBtn'); btn.disabled = true;
+  if (ls.keys('mn:s:').length) {
+    btn.disabled = false; $('homeBanner').textContent = 'A meeting summary has changes that are not saved. Open the meeting and save them, then sign out.';
+    $('homeBanner').hidden = false; $('homeBanner').dataset.copy = '1'; return;
+  }
   if (waiting()) { mustCheck = true; await flush(); }
   if (waiting()) {
     btn.disabled = false;
@@ -721,6 +853,7 @@ $('signoutBtn').addEventListener('click', async () => {
     $('homeBanner').hidden = false; return;
   }
   try { await sb.auth.signOut({ scope: 'local' }); } catch (e) { /* cleared below */ }
+  forgetSession();
   for (const k of [...ls.keys('mn:'), ...ls.keys(AUTH_STORE)]) ls.del(k);
   location.replace(location.pathname);
 });
@@ -729,10 +862,12 @@ async function boot() {
   loadPending();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  Committee.init({ sb, ask, ls, esc, $, show, clock, hasSession: () => hasSession, signIn: () => showSignIn(), signOut: () => (role() === 'owner' ? (location.hash = '') : signOutMember()), lost: async () => { await refreshAccess(); route(); }, reloadAccess: async () => { await refreshAccess(); return access; } });
   const landing = landedWith.has('access_token');
   // Show the local copy at once; the connection may be slow or absent.
-  if (signedInBefore() && !landing && !landedWith.has('error')) route();
+  if (signedInBefore() && role() && !landing && !landedWith.has('error')) route();
   await readSession();
+  await refreshAccess();
   booting = false;
   if (sb) sb.auth.onAuthStateChange((event, session) => {
     const was = hasSession; hasSession = !!session;
@@ -742,7 +877,8 @@ async function boot() {
   });
   if (landing || landedWith.has('error')) history.replaceState(null, '', location.pathname);
   if (!hasSession && (landedWith.has('error') || !signedInBefore())) {
-    showSignIn(landedWith.has('error') ? 'That link has expired or was already used. Send a new one.' : '');
+    const bad = landedWith.has('error'), oldLink = landedWith.get('error_code') === 'otp_expired';
+    showSignIn(oldLink ? 'That link has expired or was already used. Send a new one.' : bad ? 'Sign-in did not finish. Please try again.' : '');
     return;
   }
   status(); route();
